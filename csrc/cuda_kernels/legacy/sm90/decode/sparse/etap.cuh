@@ -23,7 +23,7 @@ using namespace cute;
 // tile only enters the QK GEMM.
 // One producer gathers and dequantizes paged KV. Each math warpgroup owns
 // a KV buffer and an online softmax state; two groups merge in the epilogue.
-// V4 with eight heads uses one math group so two CTAs can reside on each SM.
+// Up to 16 heads use one math group so two CTAs, and two producers, reside on each SM.
 // SplitKV keeps partial outputs and log2 LSE in FP32 for the shared combine.
 template<ModelType MODEL_TYPE, ModelType EXTRA_MODEL_TYPE, int H, bool SPLIT>
 struct EtapDecodeKernel {
@@ -40,7 +40,7 @@ static constexpr int NUM_KTILES = D_QK/64;         // 64-element tiles along d_q
 static constexpr int HALF_KTILES = NUM_KTILES/2;   // Tiles in the first half of a KV buffer; the
                                                    // second half also holds the trailing RoPE tile.
 static constexpr int B_TOPK = 64;
-static constexpr int CTAS_PER_SM = etap_decode_ctas_per_sm(MODEL_TYPE, H);
+static constexpr int CTAS_PER_SM = etap_decode_ctas_per_sm(H);
 static constexpr int NUM_MATH_WARPGROUPS = 2 / CTAS_PER_SM;
 static constexpr int NUM_THREADS = 128*(NUM_MATH_WARPGROUPS + 1);
 static constexpr int OUTPUT_DIMS = D_V / NUM_MATH_WARPGROUPS;
@@ -374,9 +374,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
         if constexpr (NUM_MATH_WARPGROUPS == 2) {
             // Budget all three warpgroups together: 2 * math_regs + producer_regs
             // is 504 registers per lane, below the SM's 512-register aggregate.
-            if constexpr (H == 32) cutlass::arch::warpgroup_reg_alloc<200>();
-            else if constexpr (H == 8) cutlass::arch::warpgroup_reg_alloc<192>();
-            else cutlass::arch::warpgroup_reg_dealloc<160>();
+            cutlass::arch::warpgroup_reg_alloc<200>();
         }
         const int lane_idx = threadIdx.x % 32;
         const int warp_in_wg = idx_in_warpgroup / 32;
@@ -636,11 +634,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
         }
     } else {
         // Producer warpgroup
-        if constexpr (NUM_MATH_WARPGROUPS == 2) {
-            if constexpr (H == 32) cutlass::arch::warpgroup_reg_dealloc<104>();
-            else if constexpr (H == 8) cutlass::arch::warpgroup_reg_dealloc<120>();
-            else cutlass::arch::warpgroup_reg_alloc<184>();
-        }
+        if constexpr (NUM_MATH_WARPGROUPS == 2) cutlass::arch::warpgroup_reg_dealloc<104>();
 
         int free_phases = (1 << NUM_MATH_WARPGROUPS) - 1;    // Bit b: the phase to wait on bar_k_free[b][*]
         int q_free_phase = 0;
