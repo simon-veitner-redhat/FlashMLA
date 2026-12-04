@@ -593,6 +593,11 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
                 }
             }
 
+            if constexpr (SPLIT && NUM_MATH_WARPGROUPS == 1) {
+                // The CTA's next query rewrites col_sum and final_max without another epilogue barrier.
+                sync_epilogue(plan, epilogue_phase);
+            }
+
             using OutputType = std::conditional_t<SPLIT, float, bf16>;
             auto rOb = make_fragment_like<OutputType>(partition_fragment_C(TiledMMA_PV{}, Shape<Int<OUTPUT_DIMS>, Int<H>>{}));
             if constexpr (NUM_MATH_WARPGROUPS == 1) {
