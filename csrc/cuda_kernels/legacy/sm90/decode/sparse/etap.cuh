@@ -412,6 +412,8 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
             cute::fill(rO, 0.0f);
 
             plan.bar_q_ready.wait(q_phase);
+            // Q may arrive through cp.async (generic proxy) and is read by wgmma (async proxy).
+            fence_view_async_shared();
             q_phase ^= 1;
             if (warpgroup_idx >= num_blocks)
                 plan.bar_q_free.arrive();
