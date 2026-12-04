@@ -239,7 +239,7 @@ static __device__ __forceinline__ void load_kv_block(
 
     // Each thread stages its packed bytes in registers and writes only its own BF16 slots.
     using Packed = std::conditional_t<F::IS_FP4, uint32_t, uint2>;
-    Packed raw[HALF_KTILES][KV_ROWS];
+    Packed raw[2][HALF_KTILES][KV_ROWS];
     uint4 rope[KV_ROWS];
     auto load_half = [&](int half) {
         CUTE_UNROLL
@@ -257,7 +257,7 @@ static __device__ __forceinline__ void load_kv_block(
                         else
                             memcpy(&value, src, sizeof(value));
                     }
-                    raw[tile_idx - k_half_begin(half)][local_row] = value;
+                    raw[half][tile_idx - k_half_begin(half)][local_row] = value;
                 } else {
                     uint4 value{};
                     const auto* src = rows[local_row] + ROPE_OFFSET + (col - QUANT_DIMS)*2;
@@ -273,6 +273,8 @@ static __device__ __forceinline__ void load_kv_block(
         }
     };
     load_half(0);
+    // With one CTA per SM, keep the whole block in flight.
+    if constexpr (NUM_MATH_WARPGROUPS == 2) load_half(1);
 
     // Scales are producer-private and each scale group stays within one warp.
     __syncwarp();
@@ -307,7 +309,7 @@ static __device__ __forceinline__ void load_kv_block(
 
     CUTE_UNROLL
     for (int half = 0; half < 2; ++half) {
-        if (half == 1) load_half(1);
+        if (NUM_MATH_WARPGROUPS == 1 && half == 1) load_half(1);
         plan.bar_k_free[buf][half].wait(phase);
         __syncwarp();
         CUTE_UNROLL
@@ -318,7 +320,7 @@ static __device__ __forceinline__ void load_kv_block(
                 if (tile_idx*64 < QUANT_DIMS) {
                     const int row = local_row*KV_NUM_GROUPS + group_idx;
                     const auto scale = __bfloat162bfloat162(plan.scales[buf][row][(tile_idx*64 + idx_in_group*8) / F::QUANT_TILE_SIZE]);
-                    const auto& word = raw[tile_idx - k_half_begin(half)][local_row];
+                    const auto& word = raw[half][tile_idx - k_half_begin(half)][local_row];
                     bf16x8 value;
                     if constexpr (F::IS_FP4)
                         value = cvt_fp4x8_bf16x8(word, scale);
@@ -374,7 +376,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
         if constexpr (NUM_MATH_WARPGROUPS == 2) {
             // Budget all three warpgroups together: 2 * math_regs + producer_regs
             // is 504 registers per lane, below the SM's 512-register aggregate.
-            cutlass::arch::warpgroup_reg_alloc<200>();
+            cutlass::arch::warpgroup_reg_alloc<192>();
         }
         const int lane_idx = threadIdx.x % 32;
         const int warp_in_wg = idx_in_warpgroup / 32;
@@ -634,7 +636,7 @@ static __device__ __forceinline__ void devfunc(const SparseAttnDecodeParams &par
         }
     } else {
         // Producer warpgroup
-        if constexpr (NUM_MATH_WARPGROUPS == 2) cutlass::arch::warpgroup_reg_dealloc<104>();
+        if constexpr (NUM_MATH_WARPGROUPS == 2) cutlass::arch::warpgroup_reg_dealloc<120>();
 
         int free_phases = (1 << NUM_MATH_WARPGROUPS) - 1;    // Bit b: the phase to wait on bar_k_free[b][*]
         int q_free_phase = 0;
